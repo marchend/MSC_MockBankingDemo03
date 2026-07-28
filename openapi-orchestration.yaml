@@ -1,0 +1,331 @@
+openapi: 3.0.3
+info:
+  title: Acme Orchestration Service API
+  version: 1.0.0
+  description: >
+    Aggregation layer for the Acme Banking demo. Fans out to the Mock Backend
+    (Accounts + Transactions) and composes screen-shaped aggregates — notably
+    `GET /v1/home`. Returns **canonical** JSON (camelCase domain shapes); it does
+    NOT re-shape for any specific client — that is the BFF's job.
+
+    Secured as an OAuth2 **Resource Server**: every request requires the same
+    Okta bearer token the iOS app minted (forwarded by the BFF). The orchestrator
+    reads the CIF from the validated JWT `employeeNumber` claim, calls the Mock
+    Backend `GET /customers/{cif}` to resolve the customer profile (and its
+    internal `customerId`), THEN fans out concurrently to accounts + recent
+    transactions keyed by that `customerId` — endpoints never take a customerId.
+servers:
+  - url: http://localhost:9090
+    description: Local develop (self-hosted runner / docker compose)
+  - url: https://acme-orchestrator-qa.acmebank.test
+    description: Cloud QA
+
+security:
+  - oktaBearer: []
+
+tags:
+  - name: Home
+  - name: Accounts
+  - name: Customer
+
+paths:
+  /v1/home:
+    get:
+      tags: [Home]
+      operationId: getHome
+      summary: Aggregated Home payload (customer + accounts + recent activity)
+      description: >
+        The orchestration entry point for the Home screen. Runs THE CASCADE:
+        (1) read the CIF from the validated JWT `employeeNumber` claim;
+        (2) call the Mock Backend `GET /customers/{cif}` to resolve the customer
+        profile (which carries the internal `customerId`);
+        (3) CONCURRENTLY fan out to the Mock Backend for accounts and recent
+        transactions, both keyed by that internal `customerId`;
+        (4) compose a single `HomeData`. The customer is sourced from the backend
+        profile — NOT derived from the JWT `sub`.
+      responses:
+        '200':
+          description: Aggregated Home data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HomeData'
+              example:
+                customer:
+                  customerId: cust-1001
+                  cif: cif-002345
+                  firstName: Demo
+                  lastName: User
+                  email: demo.user@sisystems.com
+                  phoneNumber: +1-416-555-0142
+                  segment: PREMIER
+                accounts:
+                  - accountId: acct-1
+                    customerId: cust-1001
+                    displayName: Unlimited Chequing
+                    accountType: CHEQUING
+                    maskedNumber: "4821"
+                    currentBalance: 4287.52
+                    availableBalance: 4287.52
+                    currencyCode: USD
+                recentTransactions:
+                  - transactionId: txn-9
+                    accountId: acct-1
+                    description: Coffee Bar
+                    amount: -4.75
+                    postedDate: "2026-06-07T13:11:00Z"
+                    category: dining
+                    merchantName: Coffee Bar
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /v1/accounts:
+    get:
+      tags: [Accounts]
+      operationId: listAccounts
+      summary: List the signed-in customer's accounts
+      description: >
+        Passthrough to the Mock Backend. Resolves the CIF from the JWT
+        `employeeNumber` claim to the internal `customerId` (via
+        `GET /customers/{cif}`) first, then lists accounts keyed by that
+        `customerId`.
+      responses:
+        '200':
+          description: Accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /v1/accounts/{accountId}/transactions:
+    get:
+      tags: [Accounts]
+      operationId: listAccountTransactions
+      summary: List an account's transactions
+      description: >
+        Passthrough to the Mock Backend. Resolves the CIF from the JWT
+        `employeeNumber` claim to the internal `customerId` (via
+        `GET /customers/{cif}`) first, then lists the account's transactions.
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Transactions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+  /v1/customer/profile:
+    get:
+      tags: [Customer]
+      operationId: getCustomerProfile
+      summary: The signed-in customer's profile
+      description: >
+        Resolves the CIF from the validated JWT `employeeNumber` claim and returns
+        the canonical customer profile fetched from the Mock Backend
+        (`GET /customers/{cif}`), carrying the internal `customerId`. Takes NO
+        parameter — the CIF is always the signed-in user's `employeeNumber`. The BFF
+        re-shapes this canonical `Customer` into the iOS `snake_case` `CustomerDto`.
+      responses:
+        '200':
+          description: The signed-in customer's profile (canonical camelCase).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+              example:
+                customerId: cust-1001
+                cif: cif-002345
+                firstName: Demo
+                lastName: User
+                email: demo.user@sisystems.com
+                phoneNumber: +1-416-555-0142
+                segment: PREMIER
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/UpstreamUnavailable'
+
+components:
+  securitySchemes:
+    oktaBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Okta-issued OIDC access token (the same token the iOS app holds, forwarded
+        by the BFF). Validated against the Okta tenant's issuer/JWKS.
+
+  responses:
+    Unauthorized:
+      description: Missing, invalid, or expired token.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    NotFound:
+      description: Resource not found.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    UpstreamUnavailable:
+      description: The Mock Backend was unavailable or timed out.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+
+  schemas:
+    HomeData:
+      type: object
+      required: [customer, accounts, recentTransactions]
+      properties:
+        customer:
+          $ref: '#/components/schemas/Customer'
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+        recentTransactions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Transaction'
+
+    Customer:
+      type: object
+      description: >
+        Resolved from the Mock Backend customer profile, keyed by the CIF
+        (employeeNumber) on the validated JWT.
+      required: [customerId, firstName, lastName, email]
+      properties:
+        customerId:
+          type: string
+          description: The internal core-banking key from the resolved profile.
+          example: cust-1001
+        cif:
+          type: string
+          description: External customer reference (the JWT `employeeNumber` claim).
+          example: cif-002345
+        firstName:
+          type: string
+          example: Demo
+        lastName:
+          type: string
+          example: User
+        email:
+          type: string
+          example: demo.user@sisystems.com
+        phoneNumber:
+          type: string
+          nullable: true
+          example: +1-416-555-0142
+        segment:
+          type: string
+          enum: [RETAIL, PREMIER, PRIVATE, BUSINESS]
+          example: PREMIER
+
+    Account:
+      type: object
+      required:
+        - accountId
+        - customerId
+        - displayName
+        - accountType
+        - maskedNumber
+        - currentBalance
+        - availableBalance
+        - currencyCode
+      properties:
+        accountId: { type: string, example: acct-1 }
+        customerId: { type: string, example: cust-1001 }
+        displayName: { type: string, example: Unlimited Chequing }
+        accountType:
+          type: string
+          enum: [CHEQUING, SAVINGS, CREDIT, INVESTMENT]
+        maskedNumber: { type: string, example: "4821" }
+        currentBalance: { type: number, format: double, example: 4287.52 }
+        availableBalance: { type: number, format: double, example: 4287.52 }
+        currencyCode: { type: string, example: USD }
+
+    Transaction:
+      type: object
+      required: [transactionId, accountId, description, amount, postedDate]
+      properties:
+        transactionId: { type: string, example: txn-9 }
+        accountId: { type: string, example: acct-1 }
+        description: { type: string, example: Coffee Bar }
+        amount:
+          type: number
+          format: double
+          description: Negative = debit.
+          example: -4.75
+        postedDate:
+          type: string
+          format: date-time
+          example: "2026-06-07T13:11:00Z"
+        category: { type: string, nullable: true, example: dining }
+        merchantName: { type: string, nullable: true, example: Coffee Bar }
+
+    AccountList:
+      type: object
+      required: [accounts]
+      properties:
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+
+    TransactionList:
+      type: object
+      required: [transactions, total]
+      properties:
+        transactions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Transaction'
+        total:
+          type: integer
+          example: 42
+
+    ProblemDetail:
+      type: object
+      description: RFC 7807 problem document.
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }

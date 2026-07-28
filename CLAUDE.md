@@ -1,116 +1,148 @@
-# AcmeBank — Project Guide
+# Acme Orchestration Service — Project Guide
 
 ## Overview
-AcmeBank is an iOS banking app that lets users sign in with Okta OIDC, view their
-accounts and recent transactions, initiate transfers, manage cards, and pay bills.
-The app is built with SwiftUI + MVVM + Coordinator on iOS 17+, using `URLSession`
-async/await for networking and Keychain for secure token storage.
+The Acme Orchestration Service is the aggregation layer in the Acme Banking demo.
+It fans out to the Mock Backend (Accounts + Transactions), composes screen-shaped
+aggregates (notably `GET /v1/home`), and returns canonical camelCase JSON. The BFF
+calls this service and re-shapes the response for iOS clients.
 
 ## Tech Stack
 | Item | Value |
 |------|-------|
-| Platform | iOS 17+, Swift 5.10, Xcode 16+ |
-| UI Framework | SwiftUI (`@main` App + `WindowGroup`) |
-| Architecture | MVVM + Coordinator (`NavigationStack`) |
-| Auth | Okta OIDC via `okta-mobile-swift` 2.x |
-| Networking | `URLSession` + async/await |
-| DI | Constructor injection (no service locator) |
-| Notifications | `NotificationCenter` with typed wrappers |
-| Project mechanism | XcodeGen (`project.yml`) — `.xcodeproj` is generated, not committed |
-| Test framework | XCTest (unit) + XCUITest (critical UI flows) |
-| Bundle ID | `com.acmebank.mobile` |
+| Runtime | Java 21 (LTS) |
+| Framework | Spring Boot 3.3.x — Spring WebFlux (reactive) |
+| Build tool | Gradle 8 (Kotlin DSL) — `build.gradle.kts` |
+| HTTP client | Spring `WebClient` (deferred) |
+| Resilience | Resilience4j — timeout, retry, circuit breaker (deferred) |
+| Auth | Spring Security OAuth2 Resource Server — validates forwarded Okta JWT (deferred) |
+| JSON | Jackson — canonical camelCase, ISO-8601 dates, `BigDecimal` plain (deferred) |
+| Observability | Spring Boot Actuator (`/actuator/health`) |
+| Port | `9090` — coexists with Mock Backend (9091) and BFF (7071) locally |
+| Group / Artifact | `com.acmebank` / `acme-orchestrator` |
+| Test framework | JUnit 5 + Spring Boot Test + Reactor Test + WireMock (deferred) |
+
+## API Contract
+**[`openapi-orchestration.yaml`](openapi-orchestration.yaml)** — the authoritative
+OpenAPI 3.0 contract for this service. Committed at the repo root. Never delete or
+`.gitignore` this file. All endpoint implementations MUST match it exactly.
 
 ## How to Run Locally
 ```bash
-git clone <repo>
-cd MSC_MockBankingDemo03
-./setup.sh        # installs xcodegen if missing, generates .xcodeproj, opens Xcode
-```
-Manual fallback:
-```bash
-brew install xcodegen && xcodegen generate && open AcmeBank.xcodeproj
+# Requires Java 21+
+./gradlew bootRun
+# Service starts at http://localhost:9090
+# Health: http://localhost:9090/actuator/health
 ```
 
 ## How to Run Tests
 ```bash
-# In Xcode: ⌘U
-# Via CLI:
-xcodebuild test \
-  -scheme AcmeBank \
-  -destination 'platform=iOS Simulator,name=iPhone 16' \
-  CODE_SIGNING_ALLOWED=NO
+./gradlew test
 ```
 
 ## Key Directory Structure
 ```
-AcmeBank/
-├── App/            # @main entry, AppCoordinator, RootView          (deferred)
-├── Core/           # Auth, Networking, Notifications, Extensions    (deferred)
-├── Domain/         # Models + Repository protocols                  (deferred)
-├── Data/           # Remote + Mock repository implementations       (deferred)
-├── Features/       # SwiftUI screens + ViewModels + Coordinators    (ContentView implemented)
-├── DesignSystem/   # Colors, Typography, Assets                     (deferred)
-└── Resources/      # Assets.xcassets, PrivacyInfo.xcprivacy         (stubs implemented)
-AcmeBankTests/      # XCTest unit tests                              (1 bootstrap test)
-project.yml         # XcodeGen declarative spec                      (implemented)
-setup.sh            # One-shot project materialisation               (implemented)
+build.gradle.kts            # Gradle build (Kotlin DSL)
+settings.gradle.kts         # rootProject.name = "acme-orchestrator"
+openapi-orchestration.yaml  # API contract (source of truth — do not modify)
+src/
+├── main/
+│   ├── java/com/acmebank/orchestrator/
+│   │   ├── AcmeOrchestratorApplication.java   # @SpringBootApplication (implemented)
+│   │   ├── config/                            # SecurityConfig, WebClientConfig, etc. (deferred)
+│   │   ├── web/                               # Controllers (deferred)
+│   │   ├── service/                           # HomeService, AccountService (deferred)
+│   │   ├── backend/                           # MockBackendClient + impls (deferred)
+│   │   ├── model/                             # Canonical domain records (deferred)
+│   │   └── security/                          # AuthenticatedCustomer (deferred)
+│   └── resources/
+│       └── application.yml                    # server.port: 9090 (implemented)
+└── test/
+    └── java/com/acmebank/orchestrator/
+        └── AcmeOrchestratorApplicationTests.java  # context-load smoke test (implemented)
 ```
 
 ## Planned Architecture
 
-### MVVM + Coordinator (NavigationStack)
-- **View** — SwiftUI `View` struct; renders `@Published` state, forwards intent to ViewModel. Zero business logic. *(deferred — future PR)*
-- **ViewModel** — `final class: ObservableObject`; `@Published` state, calls repositories, posts `AppNotification`s. No SwiftUI imports. *(deferred — future PR)*
-- **Coordinator** — `ObservableObject`; owns `NavigationPath`, creates child Views+ViewModels, drives push/present declaratively. *(deferred — future PR)*
-- **Repository protocols** in `Domain/`; concrete implementations in `Data/`. ViewModels depend only on protocols. *(deferred — future PR)*
-
-### Coordinator Hierarchy *(deferred — future PR)*
+### Request Flow
 ```
-AppCoordinator → RootView
-  ├── LoginCoordinator   (no session)
-  └── TabBarCoordinator  (post-login TabView)
-        ├── HomeCoordinator
-        ├── TransferCoordinator
-        ├── CardsCoordinator
-        └── MoreCoordinator
+Acme BFF ──Okta JWT (forwarded)──▶ Orchestration Service ──internal──▶ Mock Backend
+                                    aggregates per screen              Accounts + Transactions
+                                    returns CANONICAL json
 ```
 
-### Auth — Okta OIDC *(deferred — future PR)*
-- `AuthServiceProtocol`: `signIn()`, `signOut()`, `refreshTokenIfNeeded()`, `isSignedIn`
-- Tokens persisted to Keychain via `KeychainStore`
-- **Keychain note:** every `SecItem*` query MUST include `kSecUseDataProtectionKeychain: true` to work in CI simulator builds (`CODE_SIGNING_ALLOWED=NO`). Without this flag, keychain calls return `errSecMissingEntitlement` (-34018) in CI.
+### OAuth2 Resource Server — Okta JWT *(deferred — future PR)*
+- Validates the forwarded Okta access token (`Authorization: Bearer …`)
+- Extracts the `cif` from the JWT `employeeNumber` claim (e.g. `cif-002345`)
+- Calls Mock Backend `GET /customers/{cif}` to resolve the internal `customerId`
+- Keeps JWT `sub` for logging/audit only
+- `SecurityConfig`: permits `/actuator/**`, `/swagger-ui/**`, `/v3/api-docs/**`; authenticates all other requests
 
-### Networking *(deferred — future PR)*
-- `APIClient`: `URLSession` wrapper; `request<T: Decodable>(_ endpoint: APIRouter) async throws -> T`
-- `APIRouter`: typed endpoint enum (accounts, transactions, transfers, bills)
-- `APIError`: `unauthorized`, `clientError`, `serverError`, `networkUnavailable`
-- `RequestInterceptor`: injects Bearer token; on refresh failure posts `AppNotification.sessionExpired`
-- Base URL injected via xcconfig key `API_BASE_URL` — never hardcoded
+### MockBackendClient Boundary *(deferred — future PR)*
+```java
+public interface MockBackendClient {
+  Mono<Customer> fetchCustomer(String cif);           // GET /customers/{cif}
+  Flux<Account> fetchAccounts(String customerId);
+  Mono<Account> fetchAccount(String accountId);
+  Flux<Transaction> fetchRecentTransactions(String customerId, int limit);
+  Flux<Transaction> fetchAccountTransactions(String accountId, int limit, int offset);
+}
+```
+- `HttpMockBackendClient` — WebClient against `mock-backend.base-url` with Resilience4j (timeout ~2s, bounded retry, circuit breaker)
+- `StubMockBackendClient` — in-memory fixtures for `develop` profile; maps CIF to demo users
 
-### Design System *(deferred — future PR)*
-- **Strictly monochrome:** navy + white + greys only — NO red/green semantic colours
-- `Color.acmeNavy` (#1B2A4A), `acmeBackground` (#F2F3F5), `acmeSurface` (white), `acmeText` (#1A1A1A), `acmeSubtext` (#6B7280)
-- Typography: `acmeTitle`, `acmeHeadline`, `acmeBody`, `acmeCaption`, `acmeMonoBalance` — all Dynamic-Type-scaled
+### Endpoints (from `openapi-orchestration.yaml`) *(deferred — future PR)*
+| Endpoint | Returns | Notes |
+|---|---|---|
+| `GET /v1/home` | `HomeData` | Cascade: CIF → customerId → fan-out accounts + recent txns |
+| `GET /v1/accounts` | `AccountList` | Resolves CIF → customerId, then lists accounts |
+| `GET /v1/accounts/{id}/transactions` | `TransactionList` | Straight passthrough by accountId |
+| `GET /v1/customer/profile` | `Customer` | Resolves CIF → backend profile |
 
-### Testing Conventions
-- **XCTest** (default): ViewModels, repositories, value-type helpers; ≥80% line coverage on `Core/` + `Features/`
-- **XCUITest** (critical flows only): Login, Transfer, Sign-out; use accessibility identifiers (never text labels); mock network via `-UITestMode YES` launch argument
+### Canonical Domain Records *(deferred — future PR)*
+`Customer`, `Account`, `Transaction`, `HomeData`, `AccountList`, `TransactionList` — Java records in `model/`
+
+### Error Handling — RFC 7807 *(deferred — future PR)*
+Spring 6 `ProblemDetail` + `GlobalExceptionHandler`:
+- 401 — missing/invalid/expired token
+- 404 — unknown account
+- 502 — Mock Backend 5xx or timeout
+- 503 — circuit breaker open
+- 504 — Mock Backend timeout
+
+### Jackson Config *(deferred — future PR)*
+Canonical camelCase (no naming override), ISO-8601 dates, `BigDecimal` plain (no scientific notation)
+
+### springdoc / Swagger UI *(deferred — future PR)*
+`GET /v3/api-docs` and `/swagger-ui/index.html` — doc paths `permitAll`, data endpoints stay authenticated
+
+### Testing Conventions *(deferred — future PR)*
+- `@WebFluxTest` + `WebTestClient` + mock JWT for controllers
+- `StepVerifier` for reactive service unit tests
+- WireMock for `HttpMockBackendClient` integration tests
+- Target ≥ 80% line coverage on `web/`, `service/`, `backend/`
 
 ## Deferred Work
-- Okta OIDC authentication (`AuthService`, `KeychainStore`, `UserSession`, `Okta.plist`)
-- AppCoordinator, RootView, coordinator hierarchy
-- Networking layer (`APIClient`, `APIRouter`, `APIError`, `RequestInterceptor`)
-- Domain models (`Account`, `Transaction`, `Customer`, `TransferRequest`)
-- Repository protocols + Mock + Remote implementations
-- Feature screens: Login, Home/Dashboard, Accounts, Transfer, Cards, More
-- Design system (`Colors.swift`, `Typography.swift`, full `Assets.xcassets`)
-- Internal notifications (`AppNotification`, `NotificationPublisher`, `NotificationKey`)
-- Core extensions (`Decimal+Currency`, `Date+Greeting`, `String+Initials`)
-- XCUITest flows (Login, Transfer, Sign-out)
-- SwiftLint (`.swiftlint.yml` with `-warnings-as-errors` in debug xcconfig)
-- xcconfig / CI secrets injection (`API_BASE_URL`, `OKTA_*`)
-- Localisation (`Localizable.strings`)
-- Home Dashboard BFF integration (`GET /v1/home`, `HomeDashboard` model)
+- OAuth2 Resource Server / Okta JWT validation (`SecurityConfig`, `spring-security-oauth2-resource-server`)
+- MockBackendClient interface + `HttpMockBackendClient` (WebClient + Resilience4j)
+- `StubMockBackendClient` (develop-profile in-memory fixtures with per-CIF demo users)
+- `HomeController` (`GET /v1/home` aggregate)
+- `AccountController` (`GET /v1/accounts`, `GET /v1/accounts/{id}/transactions`)
+- `CustomerController` (`GET /v1/customer/profile`)
+- `HomeService` (reactive fan-out + zip + compose)
+- `AccountService` (passthrough, CIF → customerId resolution)
+- Canonical domain records (`Customer`, `Account`, `Transaction`, `HomeData`, etc.)
+- `AuthenticatedCustomer` (JWT `employeeNumber` claim extractor)
+- `GlobalExceptionHandler` (RFC 7807 ProblemDetail, 502/504 upstream mapping)
+- `JacksonConfig` (ISO-8601, BigDecimal plain, camelCase)
+- `WebClientConfig` (Mock Backend WebClient + timeouts)
+- `ResilienceConfig` (Resilience4j timeout, retry, circuit breaker)
+- springdoc-openapi (Swagger UI at `/swagger-ui/index.html`, `/v3/api-docs`)
+- Per-environment profiles (`application-develop.yml`, `application-qa.yml`, `application-uat.yml`, `application-prod.yml`)
+- WireMock integration tests + Resilience fault-path tests
+- `@WebFluxTest` controller tests with mock JWT
+- Dockerfile + multi-stage container build (Temurin JRE 21)
+- docker-compose.yml (local: orchestrator + mock backend + BFF)
+- ≥ 80% test coverage (as features land)
 
 ## Git Workflow
 

@@ -1,7 +1,28 @@
-# iOS Banking App — Seed Architecture
+# Acme Orchestration Service — Seed Architecture
 
-> **Purpose:** This document is the authoritative seed specification for agentic build-out of the Acme Bank iOS app.  
-> Every screen, layer, and convention described here must be followed unless the agent receives an explicit override instruction on a per-story basis.
+> **Purpose:** Authoritative seed spec for agentic build-out of the **Acme
+> Orchestration Service** — the aggregation layer the
+> [BFF](../MockBankingBFF/acme-bff.md) calls. It fans out to the
+> [Mock Backend](../MockBankingMockBackend/acme-mock-backend.md) and composes
+> screen-shaped aggregates (notably `GET /v1/home`). API contract:
+> [`openapi-orchestration.yaml`](openapi-orchestration.yaml) — paste it into the
+> API-implementation stories. System map: [mock-banking-system.md](../mock-banking-system.md).
+
+---
+
+## 0. Where it sits
+
+```
+Acme BFF ──Okta JWT (forwarded)──▶ Orchestration Service ──internal──▶ Mock Backend
+                                    aggregates per screen              Accounts + Transactions
+                                    returns CANONICAL json
+```
+
+The orchestrator's job is **composition**: turn one client-facing request
+(`/v1/home`) into the several backend calls it needs and assemble the result. It
+returns **canonical** domain JSON (camelCase) — it does **not** re-shape for iOS;
+that's the BFF's job. It is the natural home for "get accounts *and* recent
+transactions for the Home screen" logic.
 
 ---
 
@@ -9,704 +30,314 @@
 
 | Item | Value |
 |---|---|
-| Platform | iOS 17+ |
-| Language | Swift 5.10 |
-| UI Framework | SwiftUI |
-| Architecture | MVVM + Coordinator (SwiftUI `NavigationStack`) |
-| Auth | Okta OIDC via `okta-mobile-swift` |
-| Networking | `URLSession` + async/await |
-| Dependency Injection | Constructor injection; no service locator |
-| Internal Notifications | `NotificationCenter` (typed wrappers) |
-| Minimum Xcode | 16.0 |
-| Bundle ID | `com.acmebank.mobile` |
-| App Name | `AcmeBank` |
+| Runtime | Java 21 (LTS) |
+| Framework | Spring Boot 3.3.x |
+| Web stack | Spring WebFlux (reactive) — non-blocking fan-out to the Mock Backend |
+| Build tool | Gradle 8 (Kotlin DSL) — `build.gradle.kts` is the source of truth |
+| HTTP client | Spring `WebClient` |
+| Resilience | Resilience4j (timeout, retry, circuit breaker) |
+| Auth | Spring Security **OAuth2 Resource Server** — validates the forwarded Okta JWT |
+| JSON | Jackson — **canonical camelCase** (no naming override), ISO-8601 dates, `BigDecimal` plain |
+| Observability | Spring Boot Actuator (`/actuator/health`, `/actuator/prometheus`) |
+| Container | Temurin JRE 21, multi-stage Docker build |
+| Group / Artifact | `com.acmebank` / `acme-orchestrator` |
+| Service name | `acme-orchestrator` |
+| Port | **`9090`** — `server.port: 9090` so it binds 9090 directly (run manually or in a container). Distinct from the Mock Backend (`9091`) and BFF (`7071`) so all three run locally at once. The BFF calls it here; matches the OpenAPI server URL. |
 
----
-
-## 1.5 Project file mechanism — XcodeGen
-
-The Xcode project (`AcmeBank.xcodeproj`) is **generated** from a
-declarative `project.yml` at the repo root using
-[XcodeGen](https://github.com/yonaskolb/XcodeGen). The agent never
-hand-edits `project.pbxproj` and never tries to add files to the
-project programmatically — instead it:
-
-1. Drops new `.swift` files into the right directory under `AcmeBank/`
-   (or `AcmeBankTests/`).
-2. The directory globs in `project.yml`'s `sources` block
-   (`sources: [AcmeBank]`) auto-discover the file when XcodeGen runs.
-3. CI (or the user, locally) runs `xcodegen generate` to materialise
-   `AcmeBank.xcodeproj` from the spec.
-
-Why this matters: the previous "agent hand-crafts pbxproj" approach
-left agent-written files orphaned — they sat on disk but were never
-registered in the project, so `xcodebuild` silently compiled the
-original Hello-World scaffold instead. With XcodeGen the project file
-is a generated artifact and stays in sync with the source tree by
-construction.
-
-**Reference `project.yml`** (matches the folder layout in §2):
-
-```yaml
-name: AcmeBank
-options:
-  bundleIdPrefix: com.example
-  deploymentTarget:
-    iOS: "17.0"
-targets:
-  AcmeBank:
-    type: application
-    platform: iOS
-    sources: [AcmeBank]               # globs every .swift under AcmeBank/
-    resources: [AcmeBank/Resources]   # Assets.xcassets, Info.plist, etc.
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.acmebank
-        SWIFT_VERSION: "5.10"
-  AcmeBankTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources: [AcmeBankTests]
-    dependencies:
-      - target: AcmeBank
-  AcmeBankUITests:
-    # XCUITest target for end-to-end UI flows. Empty until the first
-    # critical-flow story (login) lands; ios-build.yml's `xcodebuild
-    # test` invocation runs both targets, so an empty UI-tests target
-    # is a no-op in CI cost terms.
-    type: bundle.ui-testing
-    platform: iOS
-    sources: [AcmeBankUITests]
-    dependencies:
-      - target: AcmeBank
-schemes:
-  AcmeBank:
-    build:
-      targets: { AcmeBank: all }
-    test:
-      targets: [AcmeBankTests, AcmeBankUITests]
-```
-
-**One-time user setup** (after a fresh clone):
-```
-./setup.sh
-```
-
-The bootstrap-emitted `setup.sh` installs XcodeGen via Homebrew if
-missing, runs `xcodegen generate`, and opens the resulting
-`.xcodeproj` in Xcode. Manual fallback for environments that block
-shell scripts:
-```
-brew install xcodegen
-xcodegen generate
-open AcmeBank.xcodeproj
-```
-
-`AcmeBank.xcodeproj` is git-ignored — only `project.yml` is the
-source of truth. The bootstrap also commits a `.gitignore` covering
-the standard iOS / XcodeGen / macOS noise (`.DS_Store`, `Pods/`,
-`xcuserdata/`, `DerivedData/`, etc.) so the user never accidentally
-commits a generated artifact. (For repos that already check the
-.xcodeproj into git, the next generation step in PR B-bis will move
-them to the generated-on-CI model.)
+Generated via [Spring Initializr](https://start.spring.io) with `webflux`,
+`oauth2-resource-server`, `actuator`, `validation`; Resilience4j + WireMock +
+`org.springdoc:springdoc-openapi-starter-webflux-ui` (springdoc-openapi 2.x — the
+Spring Boot 3 / WebFlux UI starter) added in `build.gradle.kts`. springdoc
+auto-generates `GET /v3/api-docs` + `/swagger-ui/index.html` from the
+controllers/records — no hand-written spec.
 
 ---
 
 ## 2. Folder Structure
 
 ```
-AcmeBank/
-├── App/
-│   ├── AcmeBankApp.swift             # @main SwiftUI App entry (WindowGroup)
-│   ├── RootView.swift               # switches Login vs TabBar on auth state
-│   ├── AppCoordinator.swift          # root coordinator (ObservableObject)
-│   └── Okta.plist                    # Okta tenant config (gitignored)
+acme-orchestrator/
+├── build.gradle.kts · settings.gradle.kts · gradlew · gradle/
+├── Dockerfile · deploy/                     # deployment phase emits these
 │
-├── Core/
-│   ├── Auth/
-│   │   ├── AuthService.swift         # Okta token lifecycle
-│   │   ├── KeychainStore.swift       # Keychain read/write helpers
-│   │   └── UserSession.swift         # value type passed after login
-│   ├── Networking/
-│   │   ├── APIClient.swift           # URLSession wrapper
-│   │   ├── APIRouter.swift           # endpoint enum
-│   │   ├── APIError.swift            # typed error enum
-│   │   └── RequestInterceptor.swift  # injects Bearer token
-│   ├── Notifications/
-│   │   ├── AppNotification.swift     # typed notification names
-│   │   └── NotificationPublisher.swift
-│   └── Extensions/
-│       ├── Decimal+Currency.swift
-│       ├── Date+Greeting.swift
-│       └── String+Initials.swift
+├── src/main/java/com/acmebank/orchestrator/
+│   ├── AcmeOrchestratorApplication.java
+│   ├── config/
+│   │   ├── SecurityConfig.java               # OAuth2 resource server (Okta JWT)
+│   │   ├── WebClientConfig.java              # Mock Backend WebClient + timeouts
+│   │   ├── JacksonConfig.java                # ISO-8601 + BigDecimal-plain (canonical camelCase)
+│   │   └── ResilienceConfig.java
+│   ├── web/
+│   │   ├── HomeController.java               # GET /v1/home
+│   │   ├── AccountController.java            # GET /v1/accounts, /v1/accounts/{id}/transactions
+│   │   ├── CustomerController.java           # GET /v1/customer/profile
+│   │   └── error/GlobalExceptionHandler.java # RFC 7807; upstream → 502/504
+│   ├── service/
+│   │   ├── HomeService.java                  # the fan-out + compose
+│   │   └── AccountService.java
+│   ├── backend/                             # the Mock Backend boundary
+│   │   ├── MockBackendClient.java            # interface (protocol-only)
+│   │   ├── HttpMockBackendClient.java        # real WebClient impl
+│   │   └── StubMockBackendClient.java        # fixtures — run without the mock backend
+│   ├── model/                               # canonical domain records
+│   │   ├── Account.java · Transaction.java · Customer.java · HomeData.java
+│   └── security/
+│       └── AuthenticatedCustomer.java        # derived from the JWT
 │
-├── Domain/
-│   ├── Models/
-│   │   ├── Account.swift
-│   │   ├── Transaction.swift
-│   │   ├── Customer.swift
-│   │   └── TransferRequest.swift
-│   └── Repositories/              # protocol-only; no implementation here
-│       ├── AccountRepository.swift
-│       ├── TransactionRepository.swift
-│       └── CustomerRepository.swift
+├── src/main/resources/
+│   ├── application.yml · application-develop.yml
+│   ├── application-qa.yml · application-uat.yml · application-prod.yml
 │
-├── Data/
-│   ├── Remote/
-│   │   ├── AccountAPIRepository.swift
-│   │   ├── TransactionAPIRepository.swift
-│   │   └── CustomerAPIRepository.swift
-│   └── Mock/
-│       ├── MockAccountRepository.swift
-│       ├── MockTransactionRepository.swift
-│       └── MockCustomerRepository.swift
-│
-├── Features/
-│   ├── Login/
-│   │   ├── LoginCoordinator.swift
-│   │   ├── LoginView.swift
-│   │   └── LoginViewModel.swift
-│   ├── Home/
-│   │   ├── HomeCoordinator.swift
-│   │   ├── HomeView.swift
-│   │   ├── HomeViewModel.swift
-│   │   └── Views/
-│   │       ├── SignedInCardView.swift
-│   │       ├── QuickActionsView.swift
-│   │       └── AccountRowView.swift
-│   ├── Accounts/
-│   │   └── (future)
-│   ├── Transfer/
-│   │   └── (future)
-│   └── Cards/
-│       └── (future)
-│
-├── DesignSystem/
-│   ├── Colors.swift                  # named Color constants
-│   ├── Typography.swift              # Font scale helpers
-│   └── Assets.xcassets
-│
-├── Resources/
-│   ├── Info.plist
-│   └── Localizable.strings
-│
-└── AcmeBankTests/
-    ├── Core/
-    │   └── Auth/
-    │       └── AuthServiceTests.swift
-    ├── Features/
-    │   ├── Login/
-    │   │   └── LoginViewModelTests.swift
-    │   └── Home/
-    │       └── HomeViewModelTests.swift
-    └── Mocks/
-        └── (shared test doubles)
+└── src/test/java/com/acmebank/orchestrator/
+    ├── web/HomeControllerTest.java           # @WebFluxTest + mock JWT
+    ├── service/HomeServiceTest.java
+    └── backend/HttpMockBackendClientTest.java # WireMock-stubbed
 ```
 
 ---
 
-## 3. MVVM + Coordinator Pattern
+## 3. Authentication — Okta OIDC (Resource Server)
 
-### Rules
+The BFF **forwards** the user's Okta access token (`Authorization: Bearer …`).
+The orchestrator validates it independently — it's a network-reachable service,
+so it doesn't trust the caller blindly.
 
-1. **View** is a SwiftUI `View` struct. It renders from its ViewModel's `@Published` state and forwards user intent to the ViewModel. It contains zero business logic.
-2. **ViewModel** is a `final class: ObservableObject`. It holds state in `@Published` properties, calls repositories, and posts `AppNotification`s. It imports no SwiftUI view types — it stays a plain observable object so it's unit-testable without a rendered view.
-3. **Coordinator** owns navigation. It is an `ObservableObject` that holds the `NavigationStack` path, creates child Views + ViewModels, injects dependencies, and drives push/present (path append, `.sheet`, `.fullScreenCover`). No View mutates navigation state directly — it asks the coordinator.
-4. **Repository protocols** live in `Domain/`; concrete implementations live in `Data/`. ViewModels depend only on the protocol, never the concrete type.
+```yaml
+# application.yml — same Okta tenant the iOS app + BFF use
+server:
+  port: 9090          # bind 9090 directly — coexists with the Mock Backend
+                      # (9091) and BFF (7071) locally, manually or in a container
+spring:
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://integrator-2745601.okta.com/oauth2/default
+```
 
-### Binding Pattern
-
-The View observes the ViewModel's `@Published` state via `@StateObject` — no manual callbacks:
-
-```swift
-// ViewModel
-final class HomeViewModel: ObservableObject {
-    @Published private(set) var accounts: [Account] = []
-    @Published var errorMessage: String?
-
-    func loadAccounts() async { /* sets accounts / errorMessage */ }
-}
-
-// View
-struct HomeView: View {
-    @StateObject var viewModel: HomeViewModel
-
-    var body: some View {
-        List(viewModel.accounts) { AccountRowView(account: $0) }
-            .task { await viewModel.loadAccounts() }
-            .alert("Error", isPresented: .constant(viewModel.errorMessage != nil)) {
-                Button("OK") { viewModel.errorMessage = nil }
-            } message: { Text(viewModel.errorMessage ?? "") }
-    }
+```java
+@Bean
+SecurityWebFilterChain chain(ServerHttpSecurity http) {
+  return http
+    .authorizeExchange(ex -> ex
+        .pathMatchers(
+            "/actuator/health/**", "/actuator/prometheus",
+            "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**")
+          .permitAll()
+        .anyExchange().authenticated())
+    .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
+    .csrf(ServerHttpSecurity.CsrfSpec::disable)
+    .build();
 }
 ```
 
-For finer-grained streams, Combine `@Published` + `sink` inside the ViewModel is acceptable — but keep all view-facing state on `@Published` properties; never push imperative callback closures across the View/ViewModel boundary.
+The springdoc doc paths are `permitAll` so the **API docs are public**: springdoc
+serves `/v3/api-docs` (canonical camelCase) and `/swagger-ui/index.html`
+**without** an Okta token. `.anyExchange().authenticated()` is unchanged, so every
+**data** endpoint (`/v1/home`, `/v1/accounts`, …) still requires a valid Okta
+token (`401` without one). Only the API docs become public here — public docs are
+a **demo convenience**; a real service might keep its docs behind auth or disable
+them in prod. The deploy tile's Swagger link (`SWAGGER PATH =
+/swagger-ui/index.html`, the spring-boot default) then resolves to the live docs.
+
+### Deriving the customer
+
+The customer is **no longer built from the JWT `sub`**. The token now carries the
+customer's **CIF** (the external customer reference) in the `employeeNumber`
+claim, shape `cif-NNNNNN`. The cascade:
+
+1. Extract `cif` from the validated JWT `employeeNumber` claim (e.g. `cif-002345`).
+2. Call the Mock Backend **`GET /customers/{cif}`** to fetch the
+   `CustomerProfile`. That profile carries the internal **`customerId`**
+   (shape `cust-NNNN`) used to key every downstream call.
+
+So the **identity** on the Home card now comes from the **backend profile**, not
+the token. Accounts and transactions are scoped by the internal `customerId`
+returned from the profile — **not** the CIF and **not** the Okta `sub`. Keep `sub`
+only as the token subject for logging / defence-in-depth (correlate the
+authenticated principal to the resolved CIF in audit logs).
+
+> **Okta prerequisite:** the Okta authorization server (`/oauth2/default`) must
+> add a custom claim `employeeNumber` → `user.employeeNumber` to the **access**
+> token (the token the BFF forwards and the orchestrator validates). The three
+> demo users already have `employeeNumber` set on their Okta profiles. Without
+> this claim mapping the cascade has no CIF to resolve.
 
 ---
 
-## 4. Authentication — Okta OIDC
+## 4. The Mock Backend boundary
 
-### SDK
+`service/` depends only on the `MockBackendClient` interface — never the HTTP
+client directly (the same protocol-first boundary convention the BFF uses for
+its orchestration client).
 
-```
-// Swift Package Manager
-https://github.com/okta/okta-mobile-swift  tag: 2.x
-```
-
-Products to link: `OktaOidc`, `WebAuthenticationUI`
-
-### Okta.plist (gitignored — provide `.plist.example`)
-
-```xml
-<dict>
-  <key>issuer</key>      <string>https://integrator-2745601.okta.com/oauth2/default</string>
-  <key>clientId</key>   <string>REPLACE_ME</string>
-  <key>redirectUri</key><string>com.acmebank.mobile:/callback</string>
-  <key>scopes</key>     <string>openid profile email offline_access</string>
-</dict>
-```
-
-### AuthService
-
-```swift
-protocol AuthServiceProtocol {
-    func signIn() async throws -> UserSession   // presents Okta web auth via ASWebAuthenticationSession from the SwiftUI layer
-    func signOut() async throws
-    func refreshTokenIfNeeded() async throws -> String  // returns valid access token
-    var isSignedIn: Bool { get }
+```java
+public interface MockBackendClient {
+  Mono<Customer> fetchCustomer(String cif);           // GET /customers/{cif} — resolves customerId
+  Flux<Account> fetchAccounts(String customerId);
+  Mono<Account> fetchAccount(String accountId);
+  Flux<Transaction> fetchRecentTransactions(String customerId, int limit);
+  Flux<Transaction> fetchAccountTransactions(String accountId, int limit, int offset);
 }
 ```
 
-`signIn` must:
-1. Invoke the Okta browser-based OIDC flow
-2. On success, decode the ID token claims: `sub`, `name`, `email`, `auth_time`
-3. Persist access token + refresh token to Keychain via `KeychainStore`
-4. Return a `UserSession` value type
+`fetchCustomer(cif)` maps to the Mock Backend's new **`GET /customers/{cif}`**
+endpoint and returns the `CustomerProfile` (which carries the internal
+`customerId`). It runs **first** in every flow — the resolved `customerId` is what
+keys `fetchAccounts` / `fetchRecentTransactions`.
 
-### UserSession
+- **`HttpMockBackendClient`** — `WebClient` against `mock-backend.base-url`
+  ([`openapi-mock-backend.yaml`](../MockBankingMockBackend/openapi-mock-backend.yaml)
+  is the contract). Wrapped in Resilience4j: per-call **timeout** (~2s),
+  bounded **retry** on idempotent GETs, and a **circuit breaker** that fails fast
+  (→ 502/504 upstream) when the mock backend is unhealthy. The Mock Backend is
+  internal and unauthenticated, so no token is sent downstream.
+- **`StubMockBackendClient`** — returns the same Home-screen fixtures; active
+  under the `develop` profile (and in tests) so the orchestrator runs **before
+  the Mock Backend exists**. Flip to `http` via config when it's up. Its
+  `fetchCustomer` returns the **correct per-CIF customer** so the standalone run
+  still shows per-user data: `cif-002345` → Demo User (`cust-1001`),
+  `cif-008901` → Bankuser One (`cust-1002`), `cif-009012` → Norm User
+  (`cust-1003`).
 
-```swift
-struct UserSession: Codable {
-    let userId: String        // `sub` claim
-    let displayName: String   // `name` claim
-    let email: String         // `email` claim
-    let accessToken: String
-    let authTimestamp: Date   // `auth_time` claim
-    let deviceName: String    // UIDevice.current.name
-}
-```
-
-Pass `UserSession` forward through coordinators. Never store it in `UserDefaults`. Do not store it as a global singleton — inject it.
-
-### Token Refresh
-
-`RequestInterceptor` calls `AuthService.refreshTokenIfNeeded()` before every request. If the refresh fails (token revoked / expired), post `AppNotification.sessionExpired` — the root coordinator listens and redirects to login.
-
----
-
-## 5. Networking Layer
-
-### APIClient
-
-```swift
-final class APIClient {
-    init(baseURL: URL, interceptor: RequestInterceptorProtocol)
-
-    func request<T: Decodable>(_ endpoint: APIRouter) async throws -> T
-}
-```
-
-- Decodes via `JSONDecoder` with `.convertFromSnakeCase` key strategy and `.iso8601` date strategy
-- On HTTP 401 → posts `AppNotification.sessionExpired`, throws `APIError.unauthorized`
-- On HTTP 4xx → throws `APIError.clientError(statusCode:message:)`
-- On HTTP 5xx → throws `APIError.serverError(statusCode:)`
-- On `URLError` → throws `APIError.networkUnavailable`
-
-### APIRouter
-
-All endpoints are expressed as an enum with associated values:
-
-```swift
-enum APIRouter {
-    // Customer
-    case getCustomerProfile
-
-    // Accounts
-    case getAccounts
-    case getAccount(id: String)
-
-    // Transactions
-    case getTransactions(accountId: String, limit: Int, offset: Int)
-
-    // Transfers
-    case initiateTransfer(TransferRequest)
-
-    // Bills
-    case getBillPayees
-    case payBill(BillPaymentRequest)
-}
-```
-
-Each case provides: `path: String`, `method: HTTPMethod`, `body: Encodable?`, `queryItems: [URLQueryItem]?`.
-
-### Base URL
-
-Read from `Info.plist` key `API_BASE_URL`. Do not hardcode. CI injects this via xcconfig.
-
----
-
-## 6. Domain Models
-
-### Account
-
-```swift
-struct Account: Identifiable, Codable {
-    let id: String
-    let name: String
-    let maskedNumber: String      // e.g. "4821"
-    let balance: Decimal
-    let availableBalance: Decimal
-    let type: AccountType
-    let currencyCode: String      // e.g. "CAD"
-}
-
-enum AccountType: String, Codable {
-    case chequing, savings, credit, investment
-}
-```
-
-### Transaction
-
-```swift
-struct Transaction: Identifiable, Codable {
-    let id: String
-    let accountId: String
-    let description: String
-    let amount: Decimal           // negative = debit
-    let postedDate: Date
-    let category: String?
-    let merchantName: String?
-}
-```
-
-### Customer
-
-```swift
-struct Customer: Codable {
-    let id: String
-    let firstName: String
-    let lastName: String
-    let email: String
-    let phoneNumber: String?
-    let address: Address?
-}
-```
-
-### TransferRequest
-
-```swift
-struct TransferRequest: Encodable {
-    let fromAccountId: String
-    let toAccountId: String
-    let amount: Decimal
-    let memo: String?
-    let scheduledDate: Date?      // nil = immediate
-}
+```yaml
+# application-develop.yml
+mock-backend:
+  client: stub          # flip to `http` once the Mock Backend is running
+  base-url: http://localhost:9091
 ```
 
 ---
 
-## 7. Repository Protocols
+## 5. API — the orchestration
 
-```swift
-protocol AccountRepositoryProtocol {
-    func fetchAccounts() async throws -> [Account]
-    func fetchAccount(id: String) async throws -> Account
-}
+Contract: [`openapi-orchestration.yaml`](openapi-orchestration.yaml). Endpoints:
 
-protocol TransactionRepositoryProtocol {
-    func fetchTransactions(accountId: String, limit: Int, offset: Int) async throws -> [Transaction]
-}
+| Endpoint | Returns | Notes |
+|---|---|---|
+| `GET /v1/home` | `HomeData` | **the aggregate** — customer (from the backend profile) + accounts + recent transactions |
+| `GET /v1/accounts` | `AccountList` | passthrough — resolves CIF→customerId, then keys by `customerId` |
+| `GET /v1/accounts/{id}/transactions` | `TransactionList` | passthrough by `accountId` (no CIF resolution needed) |
+| `GET /v1/customer/profile` | `Customer` | passthrough — resolves CIF→the backend profile and returns it |
 
-protocol CustomerRepositoryProtocol {
-    func fetchProfile() async throws -> Customer
-}
+The customer is always the signed-in user — identity is sourced from the backend:
+extract `cif` from the JWT `employeeNumber` claim and resolve it to the backend
+profile (carrying the internal `customerId`) via `fetchCustomer(cif)`. Endpoints
+take **no** `customerId` parameter. `GET /v1/accounts` and `GET /v1/customer/profile`
+resolve CIF→profile first — `/v1/accounts` then keys `fetchAccounts` by the internal
+`customerId`, and `/v1/customer/profile` returns the resolved profile.
+`GET /v1/accounts/{id}/transactions` is a **straight passthrough by `accountId`**:
+the Mock Backend's per-account transactions endpoint is keyed by `accountId`, so no
+CIF resolution is needed there.
 
-protocol TransferRepositoryProtocol {
-    func initiateTransfer(_ request: TransferRequest) async throws -> TransferConfirmation
+### `GET /v1/home` — the headline method
+
+Resolve the customer **first** (`fetchCustomer(cif)` → internal `customerId`),
+then fan out concurrently keyed by that `customerId`, and compose one `HomeData`:
+
+```java
+public Mono<HomeData> home(AuthenticatedCustomer me) {
+  String cif = me.cif();                                   // JWT employeeNumber claim
+  return mockBackend.fetchCustomer(cif).flatMap(customer -> {
+    Flux<Account> accounts =
+        mockBackend.fetchAccounts(customer.customerId());
+    Flux<Transaction> recent =
+        mockBackend.fetchRecentTransactions(customer.customerId(), 20);
+    return Mono.zip(accounts.collectList(), recent.collectList())
+        .map(t -> new HomeData(customer, t.getT1(), t.getT2()));
+  });
 }
 ```
 
-All ViewModels depend on these protocols — never on the concrete `APIRepository` or `MockRepository` types.
+The `Customer` returned by `fetchCustomer` is the **canonical profile** record
+(the identity that lands on the Home card), carrying the internal `customerId`
+plus the external `cif`:
+
+```java
+public record Customer(
+    String customerId,      // internal core-banking key — cust-NNNN (keys accounts + txns)
+    String cif,             // external reference from the token — cif-NNNNNN
+    String firstName,
+    String lastName,
+    String email,
+    String phoneNumber,
+    String segment) {}      // RETAIL | PREMIER | PRIVATE | BUSINESS
+```
+
+Returns **canonical** JSON. The BFF's `GET /v1/home` calls this and re-shapes to
+iOS `snake_case` — see the
+[canonical→iOS transform table](../mock-banking-system.md#who-shapes-what--the-layered-contract).
 
 ---
 
-## 8. Mock Data Layer
+## 6. Error Handling — RFC 7807
 
-Mock repositories return hardcoded fixtures. They exist so screens can be built and tested without a live API.
+Spring 6 `ProblemDetail`, `application/problem+json`:
 
-```swift
-final class MockAccountRepository: AccountRepositoryProtocol {
-    func fetchAccounts() async throws -> [Account] {
-        return [
-            Account(id: "acct-1", name: "Unlimited Chequing", maskedNumber: "4821",
-                    balance: 4287.52, availableBalance: 4287.52, type: .chequing, currencyCode: "CAD"),
-            Account(id: "acct-2", name: "High-Interest Savings", maskedNumber: "9203",
-                    balance: 18940.00, availableBalance: 18940.00, type: .savings, currencyCode: "CAD"),
-            Account(id: "acct-3", name: "Visa Platinum", maskedNumber: "1188",
-                    balance: -612.34, availableBalance: 9387.66, type: .credit, currencyCode: "CAD"),
-        ]
-    }
-}
-```
-
-Convention: every story that builds a screen must use the Mock repository first. Swapping to the real API repository is a separate story.
-
-> **Note — Home screen is now data-driven.** Per the updated Home Dashboard story, the Home screen no longer renders static mock data: on appear after login it calls the BFF `GET /v1/home` (Authorization: Bearer `<Okta token>`), decodes the iOS snake_case `HomeDashboard` payload (`.convertFromSnakeCase` + `.iso8601`), and renders the logged-in user's CIF-resolved customer, accounts, and recent transactions live. Its `MockAccountRepository` has been replaced by a `HomeRepository` (behind `HomeRepositoryProtocol`); the mock fixture survives only for tests/previews.
-
----
-
-## 9. Internal Notifications
-
-All app-wide events flow through `NotificationCenter` using typed names. No magic strings.
-
-### AppNotification
-
-```swift
-enum AppNotification {
-    // Auth lifecycle
-    static let sessionExpired   = Notification.Name("com.acmebank.sessionExpired")
-    static let userSignedOut    = Notification.Name("com.acmebank.userSignedOut")
-
-    // Data events
-    static let accountsRefreshed   = Notification.Name("com.acmebank.accountsRefreshed")
-    static let transferCompleted   = Notification.Name("com.acmebank.transferCompleted")
-    static let billPaid            = Notification.Name("com.acmebank.billPaid")
-
-    // UI alerts
-    static let showGlobalError     = Notification.Name("com.acmebank.showGlobalError")
-    static let showGlobalSuccess   = Notification.Name("com.acmebank.showGlobalSuccess")
-    static let showGlobalBanner    = Notification.Name("com.acmebank.showGlobalBanner")
-}
-```
-
-### NotificationPublisher
-
-```swift
-final class NotificationPublisher {
-    static func post(_ name: Notification.Name, userInfo: [AnyHashable: Any]? = nil) {
-        NotificationCenter.default.post(name: name, object: nil, userInfo: userInfo)
-    }
-}
-```
-
-### UserInfo Keys
-
-Define typed keys as an enum to avoid stringly-typed access:
-
-```swift
-enum NotificationKey {
-    static let errorMessage   = "errorMessage"
-    static let successMessage = "successMessage"
-    static let bannerPayload  = "bannerPayload"
-    static let accounts       = "accounts"
-}
-```
-
-### Subscription Pattern
-
-The root coordinator subscribes (or a root View via `.onReceive(NotificationCenter.default.publisher(for:))`); never subscribe inside a ViewModel.
-
-```swift
-// In AppCoordinator (ObservableObject) — Combine subscription
-NotificationCenter.default.publisher(for: AppNotification.sessionExpired)
-    .receive(on: RunLoop.main)
-    .sink { [weak self] _ in self?.handleSessionExpired() }
-    .store(in: &cancellables)
-```
-
-### Alert / Banner Notifications
-
-Post `showGlobalError` with `userInfo[NotificationKey.errorMessage]` to display a non-blocking error toast from any layer. The `AppCoordinator` owns the root banner view and renders it over all content.
-
----
-
-## 10. Design System
-
-### Colors (DesignSystem/Colors.swift)
-
-**The app is STRICTLY MONOCHROME — navy + white + greys ONLY.** There are NO semantic
-colours: amounts, badges, status icons, and account-type tiles are NEVER red or green
-(a negative amount renders in the SAME near-black as a positive one). The palette below
-is the COMPLETE set — do not add accent colours.
-
-```swift
-extension Color {
-    static let acmeNavy       = Color(hex: "#1B2A4A")   // logo, SIGNED-IN card, account-type tiles, avatars, primary button
-    static let acmeBackground = Color(hex: "#F2F3F5")   // screen background
-    static let acmeSurface    = Color.white             // cards / fields
-    static let acmeText       = Color(hex: "#1A1A1A")   // ALL amounts + primary text (positive AND negative)
-    static let acmeSubtext    = Color(hex: "#6B7280")   // secondary / caption text
-    // NO acmeGreen / acmeBadgeRed — semantic colour is deliberately absent (see above).
-}
-```
-
-### Typography (DesignSystem/Typography.swift)
-
-```swift
-extension Font {
-    static let acmeTitle       = Font.system(size: 28, weight: .bold)
-    static let acmeHeadline    = Font.system(size: 17, weight: .semibold)
-    static let acmeBody        = Font.system(size: 15, weight: .regular)
-    static let acmeCaption     = Font.system(size: 13, weight: .regular)
-    static let acmeMonoBalance = Font.system(size: 17, weight: .semibold).monospacedDigit()
-}
-```
-
-All fonts must scale with Dynamic Type — prefer SwiftUI semantic text styles, or declare the fixed sizes above with `relativeTo:` (e.g. `Font.system(size: 28, weight: .bold)` paired with a relative text style) so they respond to the user's Dynamic Type setting.
-
----
-
-## 11. Coordinator Pattern
-
-```swift
-@MainActor
-protocol Coordinator: ObservableObject {
-    /// Drives the screen's `NavigationStack`; push by appending a typed route.
-    var path: NavigationPath { get set }
-}
-```
-
-```
-AppCoordinator (observed by RootView)
-  └── LoginCoordinator   (shown full-screen when no session)
-  └── TabBarCoordinator  (root TabView after login)
-        ├── HomeCoordinator
-        ├── TransferCoordinator
-        ├── CardsCoordinator
-        └── MoreCoordinator
-```
-
-`AppCoordinator` is an `ObservableObject` that `RootView` observes:
-1. Check `AuthService.isSignedIn`
-2. If false → `RootView` renders the Login flow (`LoginView` driven by `LoginCoordinator`)
-3. If true → restore `UserSession` from Keychain, render `TabBarCoordinator`'s `TabView`
-4. Observes `AppNotification.sessionExpired` → flips published state back to the Login flow
-
-Each coordinator owns a `NavigationStack(path: $coordinator.path)`; child screens are pushed by appending a typed route to `path` and resolved with `.navigationDestination(for:)`. Modal / full-screen presentation uses `.sheet` / `.fullScreenCover` bound to coordinator state — purely declarative, no imperative `push`/`present` calls.
-
----
-
-## 12. Error Handling Convention
-
-- ViewModels catch errors from repositories and map them to user-facing strings.
-- ViewModels call `NotificationPublisher.post(.showGlobalError, userInfo: [NotificationKey.errorMessage: message])` for errors that should surface globally (e.g., session expiry, network loss).
-- For screen-local errors (e.g., a form validation failure), the ViewModel sets an `@Published errorMessage` (or a typed error enum); the View renders it via `.alert` or an inline error view.
-- Never present alerts from a ViewModel. The ViewModel only publishes error state — the View decides how to render it (`.alert`, inline banner). All UI decisions belong in the View.
-
----
-
-## 13. Testing Conventions
-
-Two test layers — pick the right one for the change:
-
-### 13.1 XCTest (unit) — the default
-
-Used for: ViewModels, repositories, value-type extensions, format helpers.
-
-- Every ViewModel has a corresponding `*Tests.swift` in `AcmeBankTests/Features/`.
-- Inject mock repositories via constructor. No method swizzling or global state.
-- Use `XCTestExpectation` + `async/await` for async ViewModel calls.
-- Do not test SwiftUI view layout; test ViewModel `@Published` state transitions and outputs.
-- Target ≥80% line coverage on `Core/` and `Features/` targets.
-
-```swift
-// Example
-func test_fetchAccounts_populatesAccounts() async {
-    let repo = MockAccountRepository()
-    let vm = HomeViewModel(accountRepository: repo, session: .stub)
-
-    await vm.loadAccounts()
-
-    XCTAssertEqual(vm.accounts.count, 3)   // assert published state, not a callback
-}
-```
-
-### 13.2 XCUITest (UI) — for critical flows only
-
-Used for: end-to-end happy paths the user can't sign off on without
-seeing a real screen — login, transfer confirmation, sign-out.
-
-- Live in a separate target `AcmeBankUITests/` (XCUITest framework,
-  declared in `project.yml` as `type: bundle.ui-testing`).
-- Drive the app via `XCUIApplication`. Use accessibility identifiers
-  (`accessibilityIdentifier = "loginButton"`) so locators are stable
-  across copy / layout changes — never rely on visible text labels.
-- One file per critical flow: `LoginUITests.swift`, `TransferUITests.swift`.
-- Skip UI tests for individual ViewModel behaviour — that's what
-  XCTest is for. UI tests are slow (10–60s each) and brittle; reserve
-  them for the flows that genuinely need a rendered simulator.
-- Mock the network at the boundary: launch with
-  `XCUIApplication().launchArguments += ["-UITestMode", "YES"]` and
-  wire the app to substitute `MockAccountRepository` (etc.) when
-  that flag is set. Real Okta/network in a UI test is a CI flake source.
-
-```swift
-// Example
-final class LoginUITests: XCTestCase {
-    func test_login_with_valid_credentials_navigates_to_home() {
-        let app = XCUIApplication()
-        app.launchArguments += ["-UITestMode", "YES"]
-        app.launch()
-
-        app.textFields["usernameField"].tap()
-        app.textFields["usernameField"].typeText("user@example.com")
-        app.secureTextFields["passwordField"].tap()
-        app.secureTextFields["passwordField"].typeText("Password1!")
-        app.buttons["signInButton"].tap()
-
-        // Home tab bar appears within 5s on a successful auth flow.
-        XCTAssertTrue(
-            app.tabBars.element.waitForExistence(timeout: 5),
-            "Home tab bar should appear after successful login"
-        )
-    }
-}
-```
-
-### 13.3 Picking the right layer
-
-| If the change is… | Write… |
+| Condition | HTTP |
 |---|---|
-| New / changed ViewModel logic, repository call, format helper | XCTest (always) |
-| New screen on a critical user flow (login, transfer, sign-out) | XCTest for the ViewModel **and** XCUITest for the flow |
-| UI polish (colour, spacing, copy) | XCTest for any ViewModel state change; no UI test needed |
-| Pure refactor with no behaviour change | Existing tests should pass; don't add new ones |
+| Missing/invalid/expired token | 401 |
+| Mock Backend 5xx / timeout | 502 / 504 |
+| Circuit breaker open | 503 |
+| Unknown account | 404 |
+
+Never leak a Mock Backend stack trace upstream — map to a clean problem document.
 
 ---
 
-## 14. CI Conventions
+## 7. Configuration — per environment
 
-- `xcodebuild test -scheme AcmeBank -destination 'platform=iOS Simulator,name=iPhone 16'`
-- Fail on any warning: `OTHER_SWIFT_FLAGS = -warnings-as-errors` in debug xcconfig
-- Run `swiftlint` on every PR — rules file at `.swiftlint.yml` at repo root
-- No secret values in source; all Okta / API config via xcconfig injected by CI
+Profile selected by `SPRING_PROFILES_ACTIVE` (mapped from the deploy branch).
+
+| Profile | Branch | `mock-backend` | Notes |
+|---|---|---|---|
+| `develop` | `develop` | `stub` (or `http://localhost:9091`) | Local on your Mac |
+| `qa` / `uat` / `prod` | `qa` / `uat` / `main` | real Mock Backend per env | Cloud |
+
+No secrets in source — the Okta issuer + mock-backend URL come from
+profile-scoped config / env vars.
 
 ---
 
-## 15. Story Implementation Checklist
+## 8. Testing Conventions
 
-Every agent story must complete **all** of the following before marking done:
+JUnit 5 + Spring Boot Test + Reactor Test + **WireMock**, ≥80% coverage.
 
-- [ ] Feature compiles with zero warnings
-- [ ] ViewModel has unit tests (≥80% coverage) — XCTest target `AcmeBankTests`
-- [ ] If the story is a critical user flow (login / transfer / sign-out) it also has an XCUITest in `AcmeBankUITests/`
-- [ ] Mock repository used (real API wired in a follow-up story)
-- [ ] All touch targets ≥ 44×44 pt
-- [ ] Dynamic Type tested at `accessibilityExtraExtraLarge`
-- [ ] `NotificationPublisher` used for any cross-screen event (no delegate callbacks across feature boundaries)
-- [ ] No SwiftUI view types in ViewModel files (ViewModels stay framework-free `ObservableObject`s)
-- [ ] No business logic in View files
-- [ ] SwiftLint passes with zero violations
-- [ ] Coordinator handles all navigation; Views don't mutate navigation state directly
+- `@WebFluxTest` + `WebTestClient` + `spring-security-test` (mock JWT) for
+  controllers — assert routing, auth (401 without a token), and the **canonical
+  wire shape**.
+- `HomeService` unit tests with a mocked `MockBackendClient` + `StepVerifier`
+  (assert the zip/compose, e.g. 3 accounts + N recent txns).
+- `HttpMockBackendClient` against **WireMock** — never a live Mock Backend.
+- Resilience: a WireMock fault/timeout → circuit-breaker/timeout path → 502/504.
+
+---
+
+## 9. Deployment
+
+Containerized Spring Boot — the MothershipCode **CI/CD deployment phase** emits
+the `Dockerfile`, `deploy.yml`, and local `docker-compose.yml` on **Add CI/CD**.
+Since the app binds `server.port: 9090`, set the deployment editor's
+**container port + develop host port to `9090`** (override the synthesised
+`8080` so the container mapping + health check match the app). The BFF reaches
+it at `http://localhost:9090`. See
+[the system doc's deployment section](../mock-banking-system.md#local-auto-deployment--yes-the-platform-supports-this-now).
+**To just run it by hand** (no pipeline/runner): `./gradlew bootRun` → it comes
+up on `:9090`. Build **after** the Mock Backend, **before** the BFF.
+
+---
+
+## 10. Story Implementation Checklist
+
+**Story order:** build the **Foundation** story first (Okta security, the `MockBackendClient` + stub, canonical models, `ProblemDetail`, public springdoc). Then the **`GET /v1/home` aggregate** and the **passthrough endpoints** in parallel (both consume the foundation's client + models).
+
+- [ ] Compiles clean: `./gradlew build`
+- [ ] Endpoints match [`openapi-orchestration.yaml`](openapi-orchestration.yaml)
+- [ ] Validates the forwarded Okta JWT (same tenant); extracts `cif` from the `employeeNumber` claim and resolves the customer via `GET /customers/{cif}` (→ internal `customerId`); `sub` kept only for logging
+- [ ] springdoc serves `/v3/api-docs` + `/swagger-ui`; doc paths permitted, data endpoints stay authenticated
+- [ ] `GET /v1/home` fans out to the Mock Backend and composes `HomeData`
+- [ ] Returns **canonical** camelCase JSON — no iOS shaping here
+- [ ] Mock Backend calls go through `MockBackendClient` with timeout + circuit breaker
+- [ ] `develop` profile runs standalone against `StubMockBackendClient`
+- [ ] Upstream failures map to RFC 7807 (502/504); tests cover it via WireMock
+- [ ] No secrets in source; per-env config via profiles/env

@@ -1,94 +1,93 @@
-# Bootstrap Plan — AcmeBank iOS
+# Bootstrap Plan — Acme Orchestration Service
 
 ## In scope (this PR)
 
 ### Project name + tech stack decisions
-- **App name:** AcmeBank
-- **Platform:** iOS 17+, Swift 5.10, Xcode 16+
-- **UI framework:** SwiftUI (`@main` App + `WindowGroup` + `ContentView`)
-- **Architecture:** MVVM + Coordinator (NavigationStack) — stubs only; full wiring is future work
-- **Project mechanism:** XcodeGen (`project.yml` at repo root); `.xcodeproj` is generated, not committed
-- **Test framework:** XCTest (unit) for the bootstrap test; XCUITest target declared but not populated (deferred)
-- **Bundle ID:** `com.acmebank.mobile`
+- **Service name:** `acme-orchestrator`
+- **Group / Artifact:** `com.acmebank` / `acme-orchestrator`
+- **Runtime:** Java 21 (LTS)
+- **Framework:** Spring Boot 3.3.x — Spring WebFlux (reactive)
+- **Build tool:** Gradle 8 (Kotlin DSL) — `build.gradle.kts`
+- **Test framework:** JUnit 5 + Spring Boot Test (WebFlux slice with `WebTestClient`)
+- **Port:** `9090` (hardcoded; not an Azure App Service deployment — runs locally or in a container)
+- **API contract:** `openapi-orchestration.yaml` (committed at repo root — source of truth)
 
 ### Directory structure (bootstrap only)
 ```
-AcmeBank/
-├── App/
-│   └── AcmeBankApp.swift       # @main SwiftUI entry point
-├── Features/
-│   └── ContentView.swift       # Hello-World placeholder screen
-└── Resources/
-    └── Assets.xcassets/
-        ├── Contents.json
-        └── AppIcon.appiconset/
-            └── Contents.json
-AcmeBank/
-├── AcmeBank.entitlements       # keychain-access-groups stub
-└── PrivacyInfo.xcprivacy       # required-reason API manifest
-AcmeBankTests/
-└── AcmeBankTests.swift         # one trivial test (ContentView initialises)
-project.yml                     # XcodeGen spec
-.gitignore                      # iOS/XcodeGen standard ignores
-setup.sh                        # one-shot: xcodegen generate + open Xcode
-bootstrap_plan.md               # this file
-CLAUDE.md                       # project docs (full architecture described)
-AGENT.md                        # identical to CLAUDE.md
+build.gradle.kts
+settings.gradle.kts
+gradlew / gradlew.bat / gradle/
+src/
+├── main/
+│   ├── java/com/acmebank/orchestrator/
+│   │   └── AcmeOrchestratorApplication.java   # @SpringBootApplication entry point
+│   └── resources/
+│       └── application.yml                    # server.port: 9090
+└── test/
+    └── java/com/acmebank/orchestrator/
+        └── AcmeOrchestratorApplicationTests.java  # trivial smoke test
+openapi-orchestration.yaml                    # API contract (committed, not modified)
+bootstrap_plan.md
+CLAUDE.md
+AGENT.md
+README.md
+.gitignore
 ```
 
-### Files this PR creates
+### Files this PR creates / updates
 | File | Purpose |
 |------|---------|
-| `project.yml` | XcodeGen declarative project spec |
-| `AcmeBank/App/AcmeBankApp.swift` | `@main` SwiftUI entry — `WindowGroup { ContentView() }` |
-| `AcmeBank/Features/ContentView.swift` | Hello-World screen — `Text("AcmeBank")` |
-| `AcmeBank/Resources/Assets.xcassets/Contents.json` | Asset catalog root metadata |
-| `AcmeBank/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json` | AppIcon stub (prevents actool error) |
-| `AcmeBank/AcmeBank.entitlements` | Keychain access group stub |
-| `AcmeBank/PrivacyInfo.xcprivacy` | Privacy manifest (UserDefaults + CA92.1) |
-| `AcmeBankTests/AcmeBankTests.swift` | Trivial XCTest — `ContentView()` initialises |
-| `.gitignore` | Excludes generated `.xcodeproj`, DerivedData, etc. |
-| `setup.sh` | Installs XcodeGen, runs `xcodegen generate`, opens Xcode |
-| `CLAUDE.md` | Project docs — full architecture, deferred work, git workflow |
-| `AGENT.md` | Identical to CLAUDE.md |
+| `build.gradle.kts` | Gradle build: Spring Boot 3.3.x + WebFlux + Actuator + test deps |
+| `settings.gradle.kts` | Root project name = `acme-orchestrator` |
+| `gradlew` + `gradlew.bat` + `gradle/` | Gradle wrapper (Gradle 8.8) |
+| `src/main/java/.../AcmeOrchestratorApplication.java` | `@SpringBootApplication` + `main()` |
+| `src/main/resources/application.yml` | `server.port: 9090`; `management.endpoints` |
+| `src/test/java/.../AcmeOrchestratorApplicationTests.java` | Spring context loads successfully |
+| `openapi-orchestration.yaml` | API contract — committed verbatim, not modified |
+| `CLAUDE.md` / `AGENT.md` | Project docs — full planned architecture + git workflow |
+| `README.md` | Brief project readme |
+| `bootstrap_plan.md` | This file |
+| `.gitignore` | Java / Gradle / IDE ignores |
 
 ### How to run the project locally
 ```bash
-git clone <repo>
-cd MSC_MockBankingDemo03
-./setup.sh        # installs xcodegen if needed, generates .xcodeproj, opens Xcode
-```
-Manual fallback:
-```bash
-brew install xcodegen
-xcodegen generate
-open AcmeBank.xcodeproj
+./gradlew bootRun
+# Service starts at http://localhost:9090
+# Health: http://localhost:9090/actuator/health
 ```
 
 ### How to run tests
-In Xcode: ⌘U  
-Via CLI: `xcodebuild test -scheme AcmeBank -destination 'platform=iOS Simulator,name=iPhone 16'`
+```bash
+./gradlew test
+```
 
 ### Definition of Hello World
-The app launches in the iOS Simulator and displays a centered "AcmeBank" title on a white background. One XCTest passes confirming `ContentView()` initialises without error.
+The service starts, binds port 9090, and responds `200 OK` to
+`GET /actuator/health` with `{"status":"UP"}`. One Spring Boot test
+confirms the application context loads without error.
 
 ---
 
 ## Out of scope — deferred to future work
 
-- **Okta OIDC authentication** (`AuthService`, `KeychainStore`, `UserSession`, `Okta.plist`) — future PR
-- **MVVM + Coordinator wiring** (`AppCoordinator`, `RootView`, `LoginCoordinator`, `TabBarCoordinator`, `HomeCoordinator`, etc.) — future PRs
-- **Networking layer** (`APIClient`, `APIRouter`, `APIError`, `RequestInterceptor`) — future PR
-- **Domain models** (`Account`, `Transaction`, `Customer`, `TransferRequest`) — future PR
-- **Repository protocols** (`AccountRepositoryProtocol`, `TransactionRepositoryProtocol`, etc.) — future PR
-- **Mock data layer** (`MockAccountRepository`, `MockTransactionRepository`, `MockCustomerRepository`) — future PR
-- **Remote API repositories** (`AccountAPIRepository`, etc.) — future PR
-- **Feature screens** (Login, Home/Dashboard, Accounts, Transfer, Cards, More) — future PRs
-- **Design system** (`Colors.swift`, `Typography.swift`, full `Assets.xcassets` with palette) — future PR
-- **Internal notifications** (`AppNotification`, `NotificationPublisher`, `NotificationKey`) — future PR
-- **Core extensions** (`Decimal+Currency`, `Date+Greeting`, `String+Initials`) — future PR
-- **XCUITest flows** (Login, Transfer, Sign-out UI tests) — future PRs (declared target only)
-- **SwiftLint** (`.swiftlint.yml` rules file) — future PR
-- **xcconfig / CI secrets injection** (`API_BASE_URL`, `OKTA_*` config) — future PR
-- **Localisation** (`Localizable.strings`) — future PR
-- **Home Dashboard BFF integration** (`GET /v1/home`, `HomeDashboard` model) — future PR
+- **OAuth2 Resource Server / Okta JWT validation** (`SecurityConfig.java`, `spring-security-oauth2-resource-server`) — future PR
+- **MockBackendClient interface + HttpMockBackendClient** (WebClient fan-out) — future PR
+- **StubMockBackendClient** (develop-profile in-memory fixtures) — future PR
+- **HomeController** (`GET /v1/home` aggregate — customer + accounts + recent txns) — future PR
+- **AccountController** (`GET /v1/accounts`, `GET /v1/accounts/{id}/transactions`) — future PR
+- **CustomerController** (`GET /v1/customer/profile`) — future PR
+- **HomeService** (reactive fan-out + zip + compose) — future PR
+- **AccountService** (passthrough, CIF→customerId resolution) — future PR
+- **Canonical domain records** (`Customer`, `Account`, `Transaction`, `HomeData`, `AccountList`, `TransactionList`) — future PR
+- **AuthenticatedCustomer** (JWT `employeeNumber` claim extractor) — future PR
+- **GlobalExceptionHandler** (RFC 7807 `ProblemDetail` upstream mapping 502/504) — future PR
+- **JacksonConfig** (ISO-8601 dates, BigDecimal plain, camelCase) — future PR
+- **WebClientConfig** (Mock Backend WebClient + timeouts) — future PR
+- **ResilienceConfig** (Resilience4j timeout, retry, circuit breaker) — future PR
+- **springdoc-openapi** (Swagger UI at `/swagger-ui/index.html`, `/v3/api-docs`) — future PR
+- **Per-environment application profiles** (`application-develop.yml`, `application-qa.yml`, `application-uat.yml`, `application-prod.yml`) — future PR
+- **WireMock integration tests** (`HttpMockBackendClientTest`, resilience/fault paths) — future PR
+- **@WebFluxTest controller tests with mock JWT** — future PR
+- **Dockerfile + multi-stage container build** — future PR (CI/CD deployment phase)
+- **docker-compose.yml** (local multi-service: orchestrator + mock backend + BFF) — future PR
+- **≥80% test coverage** — future PRs as features land
